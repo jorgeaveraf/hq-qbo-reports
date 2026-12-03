@@ -751,6 +751,14 @@ function updateAgingExport(entities) {
   try {
     const deploymentState = readAgingDeploymentState_();
     if (isAgingDeploymentActive_(deploymentState)) {
+      const stage = deploymentState.stages && deploymentState.stages[deploymentState.current_stage];
+      const started = stage && Date.parse(stage.started_at || '');
+      if (deploymentState.status === 'processing' && Number.isFinite(started) &&
+          Date.now() - started >= AGING_OPERATIONAL_DEPLOYMENT.staleRunningSeconds * 1000) {
+        throw new Error('The report was not updated: configuration deployment ' +
+          deploymentState.operation_id + ' is stalled at ' + deploymentState.current_stage +
+          '. Recover the configuration deployment before refreshing.');
+      }
       const delegated = {
         status: 'delegated_to_configuration_deployment',
         event: 'aging_sheet_export_delegated',

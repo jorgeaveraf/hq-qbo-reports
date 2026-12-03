@@ -152,6 +152,10 @@ function processBalanceConfigurationDeployment() {
   } catch (error) {
     const state = readBalanceDeploymentState_();
     let retryScheduled = false;
+    if (error && error.reportTriggerScheduling && state && stage &&
+        state.operationId === operationId && state.stages[stage].status === 'completed') {
+      stage = state.currentStage;
+    }
     if (state && stage && state.operationId === operationId) {
       const ss = state.stages[stage];
       ss.error = String(error && error.message || error);
@@ -163,13 +167,15 @@ function processBalanceConfigurationDeployment() {
         ss.retryScheduled = true;
         state.status = 'pending';
         retryScheduled = true;
-        scheduleBalanceDeploymentWorker_(BALANCE_OPERATIONAL_DEPLOYMENT.failureRetryDelayMs);
       } else {
         ss.status = 'failed';
         ss.retryScheduled = false;
         state.status = 'failed';
       } persistBalanceDeploymentState_(state);
       updateBalanceDeploymentReceipt_(state);
+      if (retryScheduled) retryScheduled = tryReportDeploymentRetry_(
+        () => scheduleBalanceDeploymentWorker_(BALANCE_OPERATIONAL_DEPLOYMENT.failureRetryDelayMs),
+        state, stage, persistBalanceDeploymentState_, updateBalanceDeploymentReceipt_);
     } Logger.log(JSON.stringify({
       event: 'balance_sheet_configuration_deployment_stage_failed',
       operationId,
@@ -358,19 +364,11 @@ function persistBalanceDeploymentState_(state) {
 }
 
 function scheduleBalanceDeploymentWorker_(delayMs) {
-  deleteBalanceDeploymentWorkerTriggers_();
-  const delay = Math.max(1000,  Number(delayMs || 0));
-  const trigger = ScriptApp.newTrigger(BALANCE_OPERATIONAL_DEPLOYMENT.workerHandler).timeBased().after(delay).create();
-  return {
-    triggerId: trigger.getUniqueId(),
-    delayMs: delay
-  };
+  return replaceReportDeploymentTrigger_(BALANCE_OPERATIONAL_DEPLOYMENT.workerHandler, delayMs);
 }
 
 function deleteBalanceDeploymentWorkerTriggers_() {
-  const triggers = ScriptApp.getProjectTriggers().filter(trigger => trigger.getHandlerFunction() === BALANCE_OPERATIONAL_DEPLOYMENT.workerHandler);
-  triggers.forEach(trigger => ScriptApp.deleteTrigger(trigger));
-  return triggers.length;
+  return cleanupReportDeploymentTriggers_(BALANCE_OPERATIONAL_DEPLOYMENT.workerHandler);
 }
 
 function inspectBalanceDeploymentWorkerTriggers_() {
@@ -427,4 +425,136 @@ function updateBalanceDeploymentReceipt_(state) {
   receipt.last_error = state.lastError;
   properties.setProperty(BALANCE_ENTITY_CONTROL.pushReceiptProperty,  JSON.stringify(receipt));
   return receipt;
+}
+
+
+function resumeReportConfigurationDeployment(expectedVersion) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) throw new Error('Another report operation is running.');
+  try {
+    return resumeReportDeploymentState_(readBalanceDeploymentState_(), expectedVersion,
+      BALANCE_OPERATIONAL_DEPLOYMENT.staleProcessingSeconds, persistBalanceDeploymentState_,
+      updateBalanceDeploymentReceipt_,
+      () => scheduleBalanceDeploymentWorker_(BALANCE_OPERATIONAL_DEPLOYMENT.nextStageDelayMs));
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Keep these helpers identical across the six standalone Apps Script projects.
+// Create the replacement before cleanup: a deletion failure must not strand work.
+function replaceReportDeploymentTrigger_(handler, delayMs) {
+  const delay = Math.max(1000, Number(delayMs || 0));
+  let trigger;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      trigger = ScriptApp.newTrigger(handler).timeBased().after(delay).create();
+      break;
+    } catch (error) {
+      Logger.log(JSON.stringify({ event: 'report_trigger_create_failed', handler, attempt,
+        error: String(error && error.message || error) }));
+      if (attempt === 3) {
+        error.reportTriggerScheduling = true;
+        throw error;
+      }
+      Utilities.sleep(attempt * 1000);
+    }
+  }
+  const triggerId = trigger.getUniqueId();
+  const deletedTriggerCount = cleanupReportDeploymentTriggers_(handler, triggerId);
+  return { triggerId, delayMs: delay, deletedTriggerCount, replaced: true, created: true };
+}
+
+function cleanupReportDeploymentTriggers_(handler, keepId) {
+  let deleted = 0;
+  try {
+    ScriptApp.getProjectTriggers().filter(trigger =>
+      trigger.getHandlerFunction() === handler && trigger.getUniqueId() !== keepId
+    ).forEach(trigger => {
+      try {
+        ScriptApp.deleteTrigger(trigger);
+        deleted++;
+      } catch (error) {
+        Logger.log(JSON.stringify({ event: 'report_trigger_cleanup_warning', handler,
+          triggerId: trigger.getUniqueId(), error: String(error && error.message || error) }));
+      }
+    });
+  } catch (error) {
+    Logger.log(JSON.stringify({ event: 'report_trigger_list_warning', handler,
+      error: String(error && error.message || error) }));
+  }
+  return deleted;
+}
+
+// Preserve the original stage error if scheduling recovery also fails.
+function tryReportDeploymentRetry_(schedule, state, stageKey, persist, receipt) {
+  try {
+    schedule();
+    return true;
+  } catch (error) {
+    const stage = state.stages[stageKey];
+    state.status = 'failed';
+    state.scheduling_error = String(error && error.message || error);
+    stage.status = 'failed';
+    stage.retry_scheduled = false;
+    stage.retryScheduled = false;
+    if (stage.lastAttempt) stage.lastAttempt.retryScheduled = false;
+    if (state.lastRetry) state.lastRetry.retryScheduled = false;
+    persist(state);
+    receipt(state);
+    Logger.log(JSON.stringify({ event: 'report_deployment_retry_not_scheduled',
+      operationId: state.operation_id || state.operationId, stage: stageKey,
+      error: stage.error, schedulingError: state.scheduling_error }));
+    return false;
+  }
+}
+
+// Explicit operator recovery only. Never resets completed stages or BigQuery checkpoints.
+function resumeReportDeploymentState_(state, expectedVersion, staleSeconds, persist, receipt, schedule) {
+  if (!state) return { status: 'no_pending_deployment' };
+  const version = state.configuration_version || state.configurationVersion;
+  const operationId = state.operation_id || state.operationId;
+  if (expectedVersion != null && Number(expectedVersion) !== Number(version)) {
+    throw new Error('Configuration changed; inspect the current operation before recovery.');
+  }
+  if (state.status === 'completed') return { status: 'already_completed', operationId };
+  const stageKey = state.current_stage || state.currentStage;
+  const stage = state.stages && state.stages[stageKey];
+  if (!stage || stage.status === 'completed') throw new Error('No incomplete stage to resume.');
+  if (state.status === 'running' || state.status === 'processing') {
+    const started = Date.parse(stage.started_at || stage.startedAt || state.updated_at || state.updatedAt || '');
+    if (!Number.isFinite(started) || Date.now() - started < staleSeconds * 1000) {
+      throw new Error('Deployment may still be running; recovery refused.');
+    }
+  }
+  if (!['failed', 'pending', 'running', 'processing'].includes(state.status)) {
+    throw new Error('Unsupported deployment recovery state: ' + state.status);
+  }
+  state.last_manual_recovery = { at: new Date().toISOString(), stage: stageKey,
+    previousStatus: state.status, previousError: stage.error || state.last_error || state.lastError || null,
+    previousSchedulingError: state.scheduling_error || null };
+  state.status = 'pending';
+  state.scheduling_error = null;
+  stage.status = 'pending';
+  stage.attempt = 0;
+  stage.attempts = 0;
+  stage.timeout_recovery_count = 0;
+  stage.retry_scheduled = false;
+  stage.retryScheduled = false;
+  if (state.attempts && typeof state.attempts === 'object') state.attempts[stageKey] = 0;
+  if ('updated_at' in state) state.updated_at = new Date().toISOString();
+  else state.updatedAt = new Date().toISOString();
+  persist(state);
+  receipt(state);
+  const scheduled = tryReportDeploymentRetry_(schedule, state, stageKey, persist, receipt);
+  if (scheduled) {
+    stage.retry_scheduled = true;
+    stage.retryScheduled = true;
+    persist(state);
+    receipt(state);
+  }
+  const result = { status: scheduled ? 'recovery_scheduled' : 'recovery_failed',
+    operationId, configurationVersion: version, stage: stageKey };
+  Logger.log(JSON.stringify({ event: 'report_configuration_recovery', ...result }));
+  return result;
 }
