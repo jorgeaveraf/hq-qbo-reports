@@ -385,7 +385,7 @@ function replaceInvoiceSnapshotRangeClients_(plan, rows, successfulClientIds) {
         'FROM `' + [BQ_CONFIG.projectId, BQ_CONFIG.rawDatasetId, stagingTableId].join('.') + '`;'
       );
     }
-    const martReference = [BQ_CONFIG.projectId, BQ_CONFIG.martDatasetId, BQ_CONFIG.snapshotsTableId].join('.');
+    const martReference = [BQ_CONFIG.projectId, BQ_CONFIG.martDatasetId, 'mart_invoice'].join('.');
     statements.push('DELETE FROM `' + martReference + '`', 'WHERE SnapshotWeek IN (' + weekScopeSql + ')', '  AND ClientId IN (' + buildInvoiceClientScopeSql_(ids) + ');');
     if (prepared.length) {
         statements.push(buildInvoiceMartInsertSql_('invoices.SnapshotWeek IN (' + weekScopeSql + ') AND invoices.ClientId IN (' + buildInvoiceClientScopeSql_(ids) + ')'));

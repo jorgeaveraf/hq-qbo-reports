@@ -180,6 +180,8 @@ test('rolling replacement touches only planned weeks and successful clients', ()
   const result = context.replaceInvoiceSnapshotRangeClients_(plan, [row], ['missing-client']);
   assert.equal(result.mode, 'rolling_successful_clients_replace');
   assert.match(query, /^BEGIN TRANSACTION;/);
+  assert.match(query, /DELETE FROM `qbo-gateway-reporting\.mart\.mart_invoice`/);
+  assert.doesNotMatch(query, /`qbo-gateway-reporting\.mart\.invoice_snapshots`/);
   assert.match(query, /SnapshotWeek IN \(DATE '2026-07-27'/);
   assert.match(query, /DATE '2026-10-12'\)/);
   assert.match(query, /ClientId IN \('missing-client'\)/);
