@@ -639,7 +639,7 @@ function fetchJsonOrThrow_(url, contextLabel) {
   if (!apiKey) throw new Error('Missing Script Property: ' + JOURNAL_CONFIG.apiKeyProperty);
   let response;
   try {
-    response = UrlFetchApp.fetch(url, {
+    response = fetchReportResponseWithCooldown_(url, {
       method: 'get',
       headers: { 'X-API-Key': apiKey },
       muteHttpExceptions: true

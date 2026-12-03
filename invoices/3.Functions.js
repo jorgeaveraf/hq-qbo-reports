@@ -1615,7 +1615,7 @@ function fetchJsonResponse_(url) {
     method: 'get', headers: { 'X-API-Key': getQboApiKey_() }, muteHttpExceptions: true
   };
   try {
-    const response = UrlFetchApp.fetch(url, options);
+    const response = fetchReportResponseWithCooldown_(url, options);
     const body = response.getContentText();
     let json = null;
     let parseError = null;

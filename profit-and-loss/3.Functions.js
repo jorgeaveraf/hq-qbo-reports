@@ -782,7 +782,7 @@ function comparePnlClients_(a, b) {
 function fetchPnlJsonOrThrow_(url, contextLabel) {
   let response;
   try {
-    response = UrlFetchApp.fetch(url, {
+    response = fetchReportResponseWithCooldown_(url, {
       method: 'get', headers: { 'X-API-Key': getQboApiKey_() }, muteHttpExceptions: true
     });
   } catch (error) {

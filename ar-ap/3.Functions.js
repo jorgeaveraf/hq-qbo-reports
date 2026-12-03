@@ -1013,13 +1013,14 @@ function fetchAgingReportBatch_(requests) {
     let responses;
     try {
       const apiKey = getAgingQboApiKey_();
-      responses = UrlFetchApp.fetchAll(pending.map(request => ({
+      responses = fetchReportBatchWithCooldown_(pending.map(request => ({
         url: request.url,
         method: 'get',
         headers: { 'X-API-Key': apiKey },
         muteHttpExceptions: true
       })));
     } catch (error) {
+      if (error && error.reportResponseCooldownExhausted) throw error;
       if (attempt < maxAttempts) {
         Utilities.sleep(AGING_DIRECT_EXPORT_CONFIG.retryDelayMs * attempt);
         continue;
@@ -1062,6 +1063,13 @@ function fetchAgingReportsIndividually_(requests, attempt, batchError) {
 }
 
 function parseAgingReportHttpResponse_(request, response, attempt) {
+  if (response && response.reportResponseCooldownError) {
+    return {
+      ...request, success: false, status: response.getResponseCode(), attempts: 4,
+      cooldownExhausted: true,
+      error: 'Report response remains incomplete after 4 attempts: ' + response.reportResponseCooldownError
+    };
+  }
   if (!response) {
     return {
       ...request,
@@ -1107,11 +1115,10 @@ function parseAgingReportPayload_(request, response, attempt) {
 
 function isRetryableAgingReportResult_(result) {
   return Boolean(
-    result && (
+    result && !result.cooldownExhausted && (
       result.status === 0 ||
       result.status === 429 ||
-      result.status >= 500 ||
-      result.parseError
+      result.status >= 500
     )
   );
 }
@@ -1489,7 +1496,7 @@ function fetchJsonResponse_(url) {
   };
 
   try {
-    const resp = UrlFetchApp.fetch(url, options);
+    const resp = fetchReportResponseWithCooldown_(url, options);
     const body = resp.getContentText();
     let json = null;
     let parseError = null;

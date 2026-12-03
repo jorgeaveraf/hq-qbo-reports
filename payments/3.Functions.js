@@ -718,12 +718,13 @@ function fetchJsonOrThrow_(url, contextLabel) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let response;
     try {
-      response = UrlFetchApp.fetch(url, {
+      response = fetchReportResponseWithCooldown_(url, {
         method: 'get',
         headers: { 'X-API-Key': apiKey },
         muteHttpExceptions: true
       });
     } catch (error) {
+      if (error && error.reportResponseCooldownExhausted) throw error;
       if (attempt >= maxAttempts) {
         throw new Error('Network error for ' + contextLabel + ' after ' + attempt + ' attempts: ' + String(error));
       }

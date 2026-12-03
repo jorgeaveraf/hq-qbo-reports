@@ -840,7 +840,7 @@ function fetchJsonResponse_(url) {
   };
 
   try {
-    const resp = UrlFetchApp.fetch(url, options);
+    const resp = fetchReportResponseWithCooldown_(url, options);
     const body = resp.getContentText();
     let json = null;
     let parseError = null;

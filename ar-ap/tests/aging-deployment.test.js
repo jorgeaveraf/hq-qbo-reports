@@ -8,7 +8,7 @@ function loadAgingContext() {
   const context = vm.createContext({});
   const projectDir = path.resolve(__dirname, '..');
 
-  ['1.Config.js', '2.Menu.js', '3.Functions.js', '5.Deployment.js'].forEach(fileName => {
+  ['1.Config.js', '2.Menu.js', '3.Functions.js', '5.Deployment.js', '8.ReportFetch.js'].forEach(fileName => {
     const source = fs.readFileSync(path.join(projectDir, fileName), 'utf8');
     vm.runInContext(source, context, { filename: fileName });
   });
@@ -274,7 +274,11 @@ test('direct export fetches reports in bounded concurrent batches', () => {
       batchSizes.push(requests.length);
       return requests.map(request => ({
         getResponseCode: () => 200,
-        getContentText: () => JSON.stringify({ url: request.url })
+        getContentText: () => JSON.stringify({ url: request.url, data: {
+          Header: { ReportName: 'BalanceDetail' },
+          Columns: { Column: [{ ColTitle: 'Amount' }] },
+          Rows: { Row: [{ ColData: [{ value: '1' }] }] }
+        } })
       }));
     }
   };
