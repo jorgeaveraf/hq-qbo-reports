@@ -64,6 +64,61 @@ test('explicit NoReportData is retried and then accepted even when Rows is omitt
   assert.equal(calls.length, 4);
 });
 
+test('HTTP 204 recovers on retry and is accepted as empty only after the last attempt', () => {
+  const noContent = response('', 204), good = response(full);
+  const recovered = load('ar-ap', [noContent, good]);
+  assert.equal(recovered.c.fetchReportResponseWithCooldown_(reportUrl, {}), good);
+  assert.deepEqual(recovered.sleeps, [30000]);
+  assert.equal(recovered.logs.at(-1).outcome, 'recovered');
+
+  const exhausted = load('ar-ap', [noContent]);
+  assert.equal(exhausted.c.fetchReportResponseWithCooldown_(reportUrl, {}), noContent);
+  assert.deepEqual(exhausted.sleeps, [30000, 60000, 90000]);
+  assert.equal(exhausted.logs.at(-1).outcome, 'accepted_empty');
+  const parsed = exhausted.c.parseReportFetchJson_(reportUrl, noContent);
+  assert.equal(parsed.data.Header.Option[0].Value, 'true');
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.data.Rows)), {});
+});
+
+test('report consumers handle an exhausted 204 without parsing an absent body', () => {
+  for (const project of ['ar-ap', 'balance-sheet', 'journal-entries', 'profit-and-loss']) {
+    const { c, sleeps } = load(project, [response('', 204)], true);
+    const fn = project === 'profit-and-loss' ? 'fetchPnlJsonOrThrow_' :
+      project === 'journal-entries' ? 'fetchJsonOrThrow_' : 'fetchJsonResponse_';
+    const result = c[fn](reportUrl, 'empty report');
+    const payload = ['ar-ap', 'balance-sheet'].includes(project) ? result.json : result;
+    assert.equal(payload.data.Header.Option[0].Value, 'true', project);
+    assert.deepEqual(sleeps, [30000, 60000, 90000], project);
+    if (result.parseError !== undefined) assert.equal(result.parseError, null, project);
+  }
+});
+
+test('synthetic empty P&L and Journal metadata follows the requested report', () => {
+  const noContent = response('', 204), { c } = load();
+  const pnl = c.parseReportFetchJson_(
+    'https://gateway.example/qbo/client-1/reports/profit-and-loss?start_date=2026-12-01&end_date=2026-12-04&accounting_method=Accrual&summarize_column_by=Class',
+    noContent);
+  assert.equal(pnl.data.Header.SummarizeColumnsBy, 'Classes');
+  assert.equal(pnl.data.Header.StartPeriod, '2026-12-01');
+  assert.equal(pnl.data.Columns.Column[0].ColType, 'Account');
+  const journal = c.parseReportFetchJson_(reportUrl, noContent);
+  assert.equal(journal.data.Header.ReportName, 'JournalReport');
+  assert.equal(journal.data.Columns.Column.length, 8);
+});
+
+test('AR/AP direct batch accepts an exhausted 204 as an empty report', () => {
+  const { c, sleeps } = load('ar-ap', [], true);
+  c.UrlFetchApp.fetchAll = () => [response('', 204)];
+  const result = c.fetchAgingReportBatch_([{
+    url: 'https://gateway.example/qbo/client-1/reports/customer-balance-detailed?report_date=2026-12-04',
+    clientId: 'client-1', reportKind: 'customer', sheetName: 'punch'
+  }]);
+  assert.equal(result[0].success, true);
+  assert.equal(result[0].status, 204);
+  assert.equal(result[0].payload.data.Header.ReportDate, '2026-12-04');
+  assert.deepEqual(sleeps, [30000, 60000, 90000]);
+});
+
 for (const [name, payload] of [['empty body', ''], ['truncated JSON', '{"data":'], ['missing report structure', {}], ['malformed nested rows', valid({ Row: [{ Rows: { Row: 'broken' } }] })]]) {
   test(name + ' remains an explicit error after exactly four attempts', () => {
     const { c, sleeps, calls, logs } = load('ar-ap', [response(payload)]);

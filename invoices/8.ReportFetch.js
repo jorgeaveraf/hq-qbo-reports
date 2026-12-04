@@ -19,6 +19,8 @@ function inspectReportFetchResponse_(url, response) {
   const status = Number(response.getResponseCode());
   // Existing callers retain their HTTP and network retry policy.
   if (status < 200 || status >= 300) return { retry: false };
+  // Gateway's explicit no-data contract has no JSON body.
+  if (status === 204 && kind === 'report') return { retry: true, reason: 'empty_report', empty: true };
   const body = response.getContentText();
   let payload;
   try { payload = JSON.parse(body); }
@@ -64,6 +66,43 @@ function inspectReportFetchResponse_(url, response) {
   if (hasIncompleteRows(rows)) return { retry: true, reason: 'incomplete_rows', empty: false };
   if (noData || !rows.length) return { retry: true, reason: 'empty_report', empty: true };
   return { retry: false };
+}
+
+function parseReportFetchJson_(url, response) {
+  if (Number(response.getResponseCode()) !== 204 || getReportFetchKind_(url) !== 'report') {
+    return JSON.parse(response.getContentText());
+  }
+  const path = String(url).split('?')[0];
+  const params = String(url).split('?')[1] || '';
+  const query = name => {
+    const match = new RegExp('(?:^|&)' + name + '=([^&]*)', 'i').exec(params);
+    return match ? decodeURIComponent(match[1].replace(/\+/g, ' ')) : '';
+  };
+  const reportName = /\/journal$/.test(path) ? 'JournalReport' :
+    /\/balance-sheet$/.test(path) ? 'BalanceSheet' :
+    /\/profit-and-loss$/.test(path) ? 'ProfitAndLoss' :
+    /\/customer-balance-detailed$/.test(path) ? 'CustomerBalanceDetail' : 'VendorBalanceDetail';
+  const header = {
+    ReportName: reportName,
+    StartPeriod: query('start_date'),
+    EndPeriod: query('end_date'),
+    ReportDate: query('report_date') || query('as_of_date'),
+    Option: [{ Name: 'NoReportData', Value: 'true' }]
+  };
+  let columns = [{ ColTitle: 'Date', ColType: 'Date', MetaData: [{ Name: 'ColKey', Value: 'tx_date' }] }];
+  if (reportName === 'ProfitAndLoss') {
+    header.ReportBasis = query('accounting_method') || 'Accrual';
+    header.SummarizeColumnsBy = query('summarize_column_by').toLowerCase() === 'class' ? 'Classes' : 'Total';
+    columns = [{ ColTitle: 'Account', ColType: 'Account', MetaData: [{ Name: 'ColKey', Value: 'account' }] }];
+  } else if (reportName === 'JournalReport') {
+    columns = ['tx_date', 'txn_type', 'doc_num', 'name', 'memo', 'account_name', 'debt_amt', 'credit_amt']
+      .map(key => ({ ColTitle: key, ColType: 'String', MetaData: [{ Name: 'ColKey', Value: key }] }));
+  }
+  return {
+    client_id: (/\/qbo\/([^/]+)\/reports\//.exec(path) || [])[1] || '',
+    environment: query('environment'),
+    data: { Header: header, Columns: { Column: columns }, Rows: {} }
+  };
 }
 
 function logReportFetchCooldown_(request, fields) {

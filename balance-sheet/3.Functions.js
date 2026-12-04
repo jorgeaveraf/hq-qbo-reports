@@ -846,7 +846,7 @@ function fetchJsonResponse_(url) {
     let parseError = null;
 
     try {
-      json = JSON.parse(body);
+      json = parseReportFetchJson_(url, resp);
     } catch (error) {
       parseError = String(error);
     }

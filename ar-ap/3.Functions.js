@@ -777,13 +777,19 @@ function updateAgingExport(entities) {
     const clientIds = Object.keys(selection.clientsById);
     const selectionDurationMs = Date.now() - selectionStartedAt;
     const directExport = fetchAgingDirectExport_(selection);
+    Logger.log(JSON.stringify({ event: 'aging_export_phase', phase: 'gateway_and_mapping_completed',
+      durationMs: Date.now() - executionStartedAt, sheetCount: directExport.sheets.length }));
     const failedSheetNames = directExport.sheets
       .filter(sheet => sheet.status !== 'fresh_qbo')
       .map(sheet => sheet.sheetName);
     const fallback = failedSheetNames.length
       ? loadAgingCompletedSnapshotFallback_(fullSelection, deploymentState)
       : { available: false, reason: 'not_needed', rowsBySheet: {} };
+    Logger.log(JSON.stringify({ event: 'aging_export_phase', phase: 'fallback_checked',
+      durationMs: Date.now() - executionStartedAt, reason: fallback.reason }));
     const spreadsheet = getTargetSpreadsheet_();
+    Logger.log(JSON.stringify({ event: 'aging_export_phase', phase: 'spreadsheet_opened',
+      durationMs: Date.now() - executionStartedAt }));
     const sheetResults = [];
     let writtenRowCount = 0;
     const writeStartedAt = Date.now();
@@ -819,7 +825,12 @@ function updateAgingExport(entities) {
 
       try {
         sortExportRows_(rows);
+        Logger.log(JSON.stringify({ event: 'aging_export_phase', phase: 'sheet_write_started',
+          sheetName: sheetExport.sheetName, rowCount: rows.length,
+          durationMs: Date.now() - executionStartedAt }));
         writeOutputSheet_(rows, sheetExport.sheetName, spreadsheet);
+        Logger.log(JSON.stringify({ event: 'aging_export_phase', phase: 'sheet_write_completed',
+          sheetName: sheetExport.sheetName, durationMs: Date.now() - executionStartedAt }));
         writtenRowCount += rows.length;
         sheetResults.push({
           sheetName: sheetExport.sheetName,
@@ -1084,7 +1095,7 @@ function parseAgingReportHttpResponse_(request, response, attempt) {
   let json = null;
   let parseError = null;
   try {
-    json = JSON.parse(body);
+    json = parseReportFetchJson_(request.url, response);
   } catch (error) {
     parseError = String(error);
   }
@@ -1502,7 +1513,7 @@ function fetchJsonResponse_(url) {
     let parseError = null;
 
     try {
-      json = JSON.parse(body);
+      json = parseReportFetchJson_(url, resp);
     } catch (error) {
       parseError = String(error);
     }

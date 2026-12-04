@@ -653,7 +653,7 @@ function fetchJsonOrThrow_(url, contextLabel) {
     throw new Error(contextLabel + ' returned HTTP ' + status + ': ' + body.slice(0, 500));
   }
   try {
-    return JSON.parse(body);
+    return parseReportFetchJson_(url, response);
   } catch (error) {
     throw new Error('Invalid JSON returned by ' + contextLabel + ': ' + String(error));
   }
