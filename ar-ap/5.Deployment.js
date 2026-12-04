@@ -527,6 +527,13 @@ function executeAgingBigQueryContinuationStage_(state) {
       return yieldAgingBigQueryCheckpoint_(checkpoint, 'execution_budget');
     }
 
+    const nextClient = checkpoint.clients[checkpoint.next_client_index];
+    if (!checkpoint.current_client && isPunchCustomerAgingReport_(nextClient, 'customer') &&
+        Date.now() - executionStartedAt >
+          AGING_OPERATIONAL_DEPLOYMENT.executionBudgetMs - 7 * 60 * 1000) {
+      return yieldAgingBigQueryCheckpoint_(checkpoint, 'punch_time_reserve');
+    }
+
     let clientResult;
     try {
       clientResult = processAgingBigQueryCheckpointClient_(checkpoint, executionStartedAt);
@@ -563,11 +570,13 @@ function executeAgingBigQueryContinuationStage_(state) {
   }
 
   if (!checkpoint.stale_cleanup_completed && !checkpoint.is_client_subset) {
+    const preservedEntities = getAgingFailedPunchEntities_(checkpoint);
     const cleanupResult = ensureAgingBigQueryQueryJob_(
       checkpoint.stale_cleanup_job_id,
       buildAgingStaleClientsDeleteQuery_(
         checkpoint.range.snapshotDate,
-        checkpoint.clients.map(client => client.id)
+        checkpoint.clients.map(client => client.id),
+        preservedEntities
       )
     );
     if (!cleanupResult.done) {
@@ -590,7 +599,8 @@ function executeAgingBigQueryContinuationStage_(state) {
       checkpoint.mart_stale_cleanup_job_id,
       buildAgingMartStaleClientsDeleteQuery_(
         checkpoint.range.snapshotDate,
-        checkpoint.clients.map(client => client.id)
+        checkpoint.clients.map(client => client.id),
+        getAgingFailedPunchEntities_(checkpoint)
       )
     );
     if (!martCleanup.done) {
@@ -847,6 +857,12 @@ function processAgingBigQueryCheckpointClient_(checkpoint, executionStartedAt) {
     assertAgingCheckpointCurrentClient_(checkpoint, client);
   }
 
+  if (isPunchCustomerAgingReport_(client, 'customer')) {
+    const punchResult = processAgingPunchStagedClient_(checkpoint, client, currentClient, clientSnapshot);
+    if (!punchResult.done) {
+      return { status: 'yielded', reason: punchResult.reason, checkpoint };
+    }
+  } else {
   if (!currentClient.delete_job_id) {
     currentClient.delete_job_id = buildAgingBigQueryJobId_(
       checkpoint.operation_id,
@@ -959,6 +975,7 @@ function processAgingBigQueryCheckpointClient_(checkpoint, executionStartedAt) {
     persistAgingBigQueryCheckpoint_(checkpoint);
     return { status: 'yielded', reason: 'mart_client_sync_pending', checkpoint };
   }
+  }
 
   checkpoint.row_count += currentClient.row_count;
   checkpoint.unique_row_count += currentClient.unique_row_count;
@@ -1000,6 +1017,86 @@ function processAgingBigQueryCheckpointClient_(checkpoint, executionStartedAt) {
     status: 'completed',
     checkpoint
   };
+}
+
+function getAgingFailedPunchEntities_(checkpoint) {
+  const failedIds = new Set((checkpoint.client_failures || []).map(failure => failure.clientId));
+  return (checkpoint.clients || [])
+    .filter(client => failedIds.has(client.id) && isPunchCustomerAgingReport_(client, 'customer'))
+    .map(client => client.entity);
+}
+
+function processAgingPunchStagedClient_(checkpoint, client, currentClient, clientSnapshot) {
+  if (currentClient.delete_job_id) {
+    throw new Error('Punch checkpoint already entered the legacy delete path; manual recovery is required.');
+  }
+  if (!currentClient.load_job_id) {
+    currentClient.load_job_id = buildAgingBigQueryJobId_(
+      checkpoint.operation_id, checkpoint.range.snapshotDate,
+      'punch_stage_load', client.id, currentClient.generation
+    );
+    currentClient.stage_table_id = 'aging_stage_' + currentClient.load_job_id;
+    checkpoint.updated_at = new Date().toISOString();
+    persistAgingBigQueryCheckpoint_(checkpoint);
+  }
+  const stageTableId = currentClient.stage_table_id || 'aging_stage_' + currentClient.load_job_id;
+  if (currentClient.row_count > 0) {
+    const existingLoadJob = getAgingBigQueryJobIfExists_(currentClient.load_job_id);
+    if (!existingLoadJob && !clientSnapshot) {
+      // This retry is still safe: the old snapshot has not been deleted.
+      try {
+        clientSnapshot = buildAgingClientSnapshot_(client, checkpoint.range, checkpoint.loaded_at);
+        assertAgingClientSnapshotMatchesCheckpoint_(clientSnapshot, currentClient);
+      } catch (error) {
+        checkpoint.current_client = null;
+        checkpoint.updated_at = new Date().toISOString();
+        persistAgingBigQueryCheckpoint_(checkpoint);
+        throw error;
+      }
+    }
+    const loadResult = ensureAgingBigQueryLoadJob_(
+      currentClient.load_job_id, checkpoint.range.snapshotDate,
+      clientSnapshot && clientSnapshot.rows, stageTableId
+    );
+    if (!loadResult.done) {
+      currentClient.phase = 'staging';
+      checkpoint.updated_at = new Date().toISOString();
+      persistAgingBigQueryCheckpoint_(checkpoint);
+      return { done: false, reason: 'punch_stage_load_pending' };
+    }
+    if (loadResult.outputRows !== null && loadResult.outputRows !== currentClient.row_count) {
+      throw new Error('Punch stage row mismatch. expected=' + currentClient.row_count +
+        ', actual=' + loadResult.outputRows);
+    }
+  } else {
+    throw new Error('Punch customer snapshot has no rows; preserving the prior snapshot.');
+  }
+
+  if (!currentClient.mart_sync_job_id) {
+    currentClient.mart_sync_job_id = buildAgingBigQueryJobId_(
+      checkpoint.operation_id, checkpoint.range.snapshotDate,
+      'punch_replace', client.id, currentClient.generation
+    );
+    checkpoint.updated_at = new Date().toISOString();
+    persistAgingBigQueryCheckpoint_(checkpoint);
+  }
+  const replaceResult = ensureAgingBigQueryQueryJob_(
+    currentClient.mart_sync_job_id,
+    buildAgingPunchStagedReplaceQuery_(checkpoint.range.snapshotDate, client.id, client.entity, stageTableId)
+  );
+  if (!replaceResult.done) {
+    currentClient.phase = 'replacing';
+    checkpoint.updated_at = new Date().toISOString();
+    persistAgingBigQueryCheckpoint_(checkpoint);
+    return { done: false, reason: 'punch_replace_pending' };
+  }
+  try {
+    BigQuery.Tables.remove(BQ_CONFIG.projectId, BQ_CONFIG.datasetId, stageTableId);
+  } catch (error) {
+    Logger.log(JSON.stringify({ event: 'aging_punch_stage_cleanup_failed',
+      stageTableId, error: String(error) }));
+  }
+  return { done: true };
 }
 
 function assertAgingCheckpointCurrentClient_(checkpoint, client) {
@@ -1212,6 +1309,7 @@ function prepareAgingBigQueryCheckpointForRetry_(operationId) {
     checkpoint.current_client.phase = 'prepared';
     checkpoint.current_client.delete_job_id = null;
     checkpoint.current_client.load_job_id = null;
+    checkpoint.current_client.stage_table_id = null;
     checkpoint.current_client.mart_sync_job_id = null;
   } else if (checkpoint.next_client_index >= checkpoint.clients.length) {
     deleteAgingBigQueryCheckpoint_(operationId);

@@ -800,11 +800,9 @@ function updateAgingExport(entities) {
       let fallbackReason = null;
 
       if (sheetExport.status !== 'fresh_qbo') {
-        const fallbackDecision = chooseAgingSheetFallback_(
-          spreadsheet,
-          sheetExport.sheetName,
-          fallback
-        );
+        const fallbackDecision = sheetExport.failures.some(failure => failure.persistentPunchEmpty)
+          ? { source: 'preserved', rows: [], reason: 'Punch customer report remained empty after cooldown.' }
+          : chooseAgingSheetFallback_(spreadsheet, sheetExport.sheetName, fallback);
         source = fallbackDecision.source;
         rows = fallbackDecision.rows;
         fallbackReason = fallbackDecision.reason;
@@ -1103,23 +1101,30 @@ function parseAgingReportHttpResponse_(request, response, attempt) {
     status: response.getResponseCode(),
     body,
     json,
-    parseError
+    parseError,
+    emptyAfterCooldown: inspectReportFetchResponse_(request.url, response).empty
   }, attempt);
 }
 
 function parseAgingReportPayload_(request, response, attempt) {
   const status = Number(response.status || 0);
-  const success = status >= 200 && status < 300 && !response.parseError;
+  const punchEmpty = isPunchCustomerAgingReport_(request.client, request.reportKind) &&
+    response.emptyAfterCooldown;
+  const success = status >= 200 && status < 300 && !response.parseError && !punchEmpty;
   return {
     ...request,
     success,
     status,
     attempts: attempt,
+    cooldownExhausted: Boolean(punchEmpty),
+    persistentPunchEmpty: Boolean(punchEmpty),
     payload: success ? response.json : null,
     parseError: response.parseError || null,
     error: success
       ? null
-      : response.error || response.parseError ||
+      : response.error || response.parseError || (punchEmpty
+        ? 'Punch customer-balance-detailed remained empty after the report cooldown.'
+        : null) ||
         ('Gateway returned HTTP ' + status + ': ' + String(response.body || '').slice(0, 300))
   };
 }
@@ -1140,6 +1145,7 @@ function compactAgingReportFailure_(result) {
     reportKind: result.reportKind,
     status: result.status || 0,
     attempts: result.attempts || 0,
+    persistentPunchEmpty: Boolean(result.persistentPunchEmpty),
     error: String(result.error || 'Unknown Aging report failure.').slice(0, 500)
   };
 }
@@ -1522,7 +1528,8 @@ function fetchJsonResponse_(url) {
       status: resp.getResponseCode(),
       body: body,
       json: json,
-      parseError: parseError
+      parseError: parseError,
+      emptyAfterCooldown: inspectReportFetchResponse_(url, resp).empty
     };
   } catch (error) {
     return {
@@ -1657,7 +1664,7 @@ function buildAgingClientSnapshot_(client, range, loadedAt) {
   const reportReconciliation = {};
 
   ['customer', 'vendor'].forEach(reportKind => {
-    const payload = fetchReport_(clientId, reportKind, range.snapshotDate);
+    const payload = fetchReport_(clientId, reportKind, range.snapshotDate, client);
     if (!payload) {
       throw new Error(
         'AR/AP report fetch failed. clientId=' + clientId +
@@ -1959,8 +1966,8 @@ function buildAgingMartClientSyncQuery_(snapshotDate, clientId) {
   ].join('\n');
 }
 
-function buildAgingMartStaleClientsDeleteQuery_(snapshotDate, clientIds) {
-  return buildAgingStaleClientsDeleteQuery_(snapshotDate, clientIds)
+function buildAgingMartStaleClientsDeleteQuery_(snapshotDate, clientIds, preservedEntities) {
+  return buildAgingStaleClientsDeleteQuery_(snapshotDate, clientIds, preservedEntities)
     .replace('`' + AGING_BIGQUERY_TABLE + '`', '`' + AGING_MART_TABLE + '`');
 }
 
@@ -2006,7 +2013,7 @@ function buildAgingMartVerificationQuery_(snapshotDate, clientIds) {
     .replace('`' + AGING_BIGQUERY_TABLE + '`', '`' + AGING_MART_TABLE + '`');
 }
 
-function buildAgingStaleClientsDeleteQuery_(snapshotDate, clientIds) {
+function buildAgingStaleClientsDeleteQuery_(snapshotDate, clientIds, preservedEntities) {
   const ids = Array.from(new Set(
     (clientIds || []).map(clientId => String(clientId || '').trim()).filter(Boolean)
   ));
@@ -2017,7 +2024,9 @@ function buildAgingStaleClientsDeleteQuery_(snapshotDate, clientIds) {
     'DELETE FROM `' + AGING_BIGQUERY_TABLE + '` ' +
     "WHERE snapshot_date = DATE '" + escapeAgingBigQueryString_(snapshotDate) + "' " +
     'AND client_id NOT IN (' + ids.map(clientId =>
-      "'" + escapeAgingBigQueryString_(clientId) + "'").join(', ') + ')'
+      "'" + escapeAgingBigQueryString_(clientId) + "'").join(', ') + ')' +
+    ((preservedEntities || []).length ? ' AND entity NOT IN (' +
+      preservedEntities.map(entity => "'" + escapeAgingBigQueryString_(entity) + "'").join(', ') + ')' : '')
   );
 }
 
@@ -2109,7 +2118,7 @@ function ensureAgingBigQueryQueryJob_(jobId, query) {
   };
 }
 
-function ensureAgingBigQueryLoadJob_(jobId, snapshotDate, rows) {
+function ensureAgingBigQueryLoadJob_(jobId, snapshotDate, rows, destinationTableId) {
   let job = getAgingBigQueryJobIfExists_(jobId);
   let payloadBytes = null;
 
@@ -2145,11 +2154,12 @@ function ensureAgingBigQueryLoadJob_(jobId, snapshotDate, rows) {
           destinationTable: {
             projectId: BQ_CONFIG.projectId,
             datasetId: BQ_CONFIG.datasetId,
-            tableId: BQ_CONFIG.tableId + '$' + partitionId
+            tableId: destinationTableId || BQ_CONFIG.tableId + '$' + partitionId
           },
           sourceFormat: 'NEWLINE_DELIMITED_JSON',
-          createDisposition: 'CREATE_NEVER',
-          writeDisposition: 'WRITE_APPEND',
+          createDisposition: destinationTableId ? 'CREATE_IF_NEEDED' : 'CREATE_NEVER',
+          writeDisposition: destinationTableId ? 'WRITE_TRUNCATE' : 'WRITE_APPEND',
+          ...(destinationTableId ? { schema: { fields: AGING_BIGQUERY_SCHEMA } } : {}),
           autodetect: false,
           ignoreUnknownValues: false,
           maxBadRecords: 0
@@ -2178,6 +2188,28 @@ function ensureAgingBigQueryLoadJob_(jobId, snapshotDate, rows) {
     outputRows,
     payloadBytes
   };
+}
+
+function buildAgingPunchStagedReplaceQuery_(snapshotDate, clientId, entity, stageTableId) {
+  const date = escapeAgingBigQueryString_(snapshotDate);
+  const id = escapeAgingBigQueryString_(clientId);
+  const entityName = escapeAgingBigQueryString_(entity);
+  const stageTable = [BQ_CONFIG.projectId, BQ_CONFIG.datasetId, stageTableId].join('.');
+  const replacementCondition = "WHERE snapshot_date = DATE '" + date +
+    "' AND entity = '" + entityName + "'";
+  const stagedCondition = "WHERE snapshot_date = DATE '" + date +
+    "' AND client_id = '" + id + "'";
+  const columns = AGING_BIGQUERY_COLUMNS.join(', ');
+  return [
+    'BEGIN TRANSACTION;',
+    'DELETE FROM `' + AGING_BIGQUERY_TABLE + '` ' + replacementCondition + ';',
+    'INSERT INTO `' + AGING_BIGQUERY_TABLE + '` (' + columns + ')',
+    'SELECT ' + columns + ' FROM `' + stageTable + '` ' + stagedCondition + ';',
+    'DELETE FROM `' + AGING_MART_TABLE + '` ' + replacementCondition + ';',
+    'INSERT INTO `' + AGING_MART_TABLE + '` (' + columns + ')',
+    'SELECT ' + columns + ' FROM `' + stageTable + '` ' + stagedCondition + ';',
+    'COMMIT TRANSACTION;'
+  ].join('\n');
 }
 
 function getAgingBigQueryQueryResult_(jobId) {
@@ -2277,7 +2309,12 @@ function clearEmptyAgingPartition_(snapshotDate) {
  * Report Extraction and Mapping
  ***********************/
 
-function fetchReport_(clientId, reportKind, reportDate) {
+function isPunchCustomerAgingReport_(client, reportKind) {
+  return reportKind === 'customer' && Boolean(client) &&
+    String(client.entityAlias || client.outputSheetName || '').trim().toLowerCase() === 'punch';
+}
+
+function fetchReport_(clientId, reportKind, reportDate, client) {
   const url = buildAgingReportUrl_(clientId, reportKind, reportDate);
   if (!url) throw new Error('Unsupported AR/AP report kind: ' + reportKind);
   const response = fetchJsonResponse_(url);
@@ -2301,6 +2338,13 @@ function fetchReport_(clientId, reportKind, reportDate) {
     throw new Error(
       'AR/AP gateway returned invalid JSON. clientId=' + clientId +
       ', reportKind=' + reportKind + ', error=' + response.parseError
+    );
+  }
+
+  if (isPunchCustomerAgingReport_(client, reportKind) && response.emptyAfterCooldown) {
+    throw new Error(
+      'Punch customer-balance-detailed remained empty after the report cooldown. ' +
+      'clientId=' + clientId + ', reportKind=' + reportKind + ', HTTP ' + response.status
     );
   }
 

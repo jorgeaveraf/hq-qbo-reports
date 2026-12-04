@@ -413,6 +413,142 @@ test('a successful 200 report with no rows is a valid zero balance', () => {
   assert.equal(snapshot.reportReconciliation.AP.sourceOpenAmountCents, 0);
 });
 
+test('Punch customer empty after cooldown fails while another entity may be empty', () => {
+  const context = loadAgingContext();
+  installFunction(context, 'fetchJsonResponse_', () => ({
+    status: 204, body: '', json: { data: { Rows: {} } },
+    parseError: null, emptyAfterCooldown: true
+  }));
+  assert.throws(
+    () => context.fetchReport_('rotated-id', 'customer', '2026-12-06', { entityAlias: 'punch' }),
+    /Punch customer-balance-detailed remained empty/
+  );
+  assert.ok(context.fetchReport_('other-id', 'customer', '2026-12-06',
+    { entityAlias: 'nova_farms' }));
+  assert.ok(context.fetchReport_('rotated-id', 'vendor', '2026-12-06',
+    { entityAlias: 'punch' }));
+});
+
+test('direct export classifies only Punch customer persistent empty as failure', () => {
+  const context = loadAgingContext();
+  const response = {
+    getResponseCode: () => 204,
+    getContentText: () => ''
+  };
+  const request = {
+    clientId: 'rotated-id', client: { entityAlias: 'punch' },
+    sheetName: 'punch', reportKind: 'customer',
+    url: 'https://gateway/qbo/rotated-id/reports/customer-balance-detailed?report_date=2026-12-06'
+  };
+  const failed = context.parseAgingReportHttpResponse_(request, response, 1);
+  assert.equal(failed.success, false);
+  assert.equal(failed.cooldownExhausted, true);
+  assert.equal(context.compactAgingReportFailure_(failed).persistentPunchEmpty, true);
+  const vendor = context.parseAgingReportHttpResponse_({ ...request,
+    reportKind: 'vendor', url: request.url.replace('customer-', 'vendor-') }, response, 1);
+  assert.equal(vendor.success, true);
+});
+
+test('Punch weekly snapshot stages rows before one atomic replacement and does not refetch on resume', () => {
+  const context = loadAgingContext();
+  const checkpoint = {
+    operation_id: 'operation-1', range: { snapshotDate: '2026-12-06' },
+    loaded_at: '2026-12-07T00:00:00Z', current_client: {}
+  };
+  const client = { id: 'rotated-id', entityAlias: 'punch', entity: 'punch_edibles_california' };
+  const current = { generation: 0, row_count: 1, load_job_id: null,
+    mart_sync_job_id: null, delete_job_id: null };
+  checkpoint.current_client = current;
+  let staged = false;
+  let replaced = false;
+  let refetched = false;
+  installFunction(context, 'persistAgingBigQueryCheckpoint_', () => {});
+  installFunction(context, 'buildAgingBigQueryJobId_', (_op, _date, kind) => kind);
+  installFunction(context, 'getAgingBigQueryJobIfExists_', () => staged ? { jobReference: {} } : null);
+  installFunction(context, 'buildAgingClientSnapshot_', () => { refetched = true; throw new Error('unexpected refetch'); });
+  installFunction(context, 'ensureAgingBigQueryLoadJob_', (_job, _date, rows, table) => {
+    assert.match(table, /^aging_stage_/);
+    if (!staged) assert.equal(rows.length, 1);
+    staged = true;
+    return { done: false };
+  });
+  const first = context.processAgingPunchStagedClient_(checkpoint, client, current, { rows: [{}] });
+  assert.equal(first.reason, 'punch_stage_load_pending');
+  installFunction(context, 'ensureAgingBigQueryLoadJob_', () => ({ done: true, outputRows: 1 }));
+  installFunction(context, 'ensureAgingBigQueryQueryJob_', (_job, query) => {
+    assert.match(query, /BEGIN TRANSACTION;/);
+    assert.match(query, /entity = 'punch_edibles_california'/);
+    assert.match(query, /INSERT INTO `qbo-gateway-reporting\.raw\.aging_snapshots`/);
+    assert.match(query, /INSERT INTO `qbo-gateway-reporting\.mart\.mart_aging`/);
+    assert.match(query, /FROM `qbo-gateway-reporting\.raw\.aging_stage_/);
+    assert.match(query, /COMMIT TRANSACTION;/);
+    replaced = true;
+    return { done: true };
+  });
+  context.BigQuery = { Tables: { remove: () => {} } };
+  assert.equal(context.processAgingPunchStagedClient_(checkpoint, client, current, null).done, true);
+  assert.equal(refetched, false);
+  assert.equal(replaced, true);
+});
+
+test('failed Punch keeps old rotated-ID rows until its staged replacement succeeds', () => {
+  const context = loadAgingContext();
+  const checkpoint = {
+    clients: [{ id: 'new-id', entity: 'punch_edibles_california', entityAlias: 'punch' }],
+    client_failures: [{ clientId: 'new-id' }]
+  };
+  const preserved = context.getAgingFailedPunchEntities_(checkpoint);
+  assert.deepEqual(JSON.parse(JSON.stringify(preserved)), ['punch_edibles_california']);
+  const cleanup = context.buildAgingStaleClientsDeleteQuery_('2026-12-06', ['new-id'], preserved);
+  assert.match(cleanup, /entity NOT IN \('punch_edibles_california'\)/);
+  const replace = context.buildAgingPunchStagedReplaceQuery_(
+    '2026-12-06', 'new-id', 'punch_edibles_california', 'stage_test');
+  assert.match(replace, /DELETE FROM `qbo-gateway-reporting\.raw\.aging_snapshots` WHERE snapshot_date = DATE '2026-12-06' AND entity = 'punch_edibles_california'/);
+  assert.match(replace, /SELECT .* FROM `qbo-gateway-reporting\.raw\.stage_test` WHERE snapshot_date = DATE '2026-12-06' AND client_id = 'new-id'/);
+});
+
+test('Punch staging load creates its own table and never appends to the live partition', () => {
+  const context = loadAgingContext();
+  let inserted = null;
+  installFunction(context, 'getAgingBigQueryJobIfExists_', () => null);
+  installFunction(context, 'waitForAgingBigQueryJobOrYield_', () => ({
+    done: true, job: { statistics: { load: { outputRows: '0' } } }
+  }));
+  installFunction(context, 'validateAgingBigQueryRow_', () => {});
+  context.Utilities.newBlob = text => ({ getBytes: () => Array.from(Buffer.from(text)) });
+  context.BigQuery = { Jobs: { insert: config => {
+    inserted = config;
+    return { jobReference: { projectId: 'qbo-gateway-reporting', jobId: 'stage-job' } };
+  } } };
+  context.ensureAgingBigQueryLoadJob_('stage-job', '2026-12-06', [], 'aging_stage_test');
+  assert.equal(inserted.configuration.load.destinationTable.tableId, 'aging_stage_test');
+  assert.equal(inserted.configuration.load.createDisposition, 'CREATE_IF_NEEDED');
+  assert.equal(inserted.configuration.load.writeDisposition, 'WRITE_TRUNCATE');
+  assert.ok(inserted.configuration.load.schema.fields.length > 0);
+});
+
+test('Punch second fetch failure releases its checkpoint before any live-table write', () => {
+  const context = loadAgingContext();
+  const current = { generation: 0, row_count: 1, load_job_id: null,
+    mart_sync_job_id: null, delete_job_id: null };
+  const checkpoint = {
+    operation_id: 'operation-1', range: { snapshotDate: '2026-12-06' },
+    loaded_at: '2026-12-07T00:00:00Z', current_client: current
+  };
+  installFunction(context, 'persistAgingBigQueryCheckpoint_', () => {});
+  installFunction(context, 'buildAgingBigQueryJobId_', () => 'stage-job');
+  installFunction(context, 'getAgingBigQueryJobIfExists_', () => null);
+  installFunction(context, 'buildAgingClientSnapshot_', () => {
+    throw new Error('Punch customer-balance-detailed remained empty');
+  });
+  installFunction(context, 'ensureAgingBigQueryLoadJob_', () => {
+    throw new Error('live-table write should not occur');
+  });
+  assert.throws(() => context.processAgingPunchStagedClient_(checkpoint,
+    { id: 'new-id', entityAlias: 'punch' }, current, null), /remained empty/);
+  assert.equal(checkpoint.current_client, null);
+});
+
 test('QBO source totals must match normalized AR/AP rows', () => {
   const context = loadAgingContext();
   const payload = {
